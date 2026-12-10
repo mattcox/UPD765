@@ -72,11 +72,11 @@ UPD765 is distributed using the [Swift Package Manager](https://swift.org/packag
 
 ```swift
 let package = Package(
-	// . . .
-	dependencies: [
-		.package(url: "https://github.com/mattcox/UPD765.git", branch: "main")
-	],
-	// . . .
+    // . . .
+    dependencies: [
+        .package(url: "https://github.com/mattcox/UPD765.git", branch: "main")
+    ],
+    // . . .
 )
 ```
 
