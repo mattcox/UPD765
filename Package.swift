@@ -27,7 +27,7 @@ let package = Package(
 		),
 		.package(
 			url: "https://github.com/mattcox/EmulatorKit",
-			branch: "main"
+			from: Version(0, 1, 0)
 		)
 	],
 	targets: [
