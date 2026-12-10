@@ -21,7 +21,8 @@ let package = Package(
 	],
 	dependencies: [
 		.package(
-			path: "../EmulatorKit"
+			url: "https://github.com/mattcox/EmulatorKit",
+			branch: "main"
 		)
 	],
 	targets: [

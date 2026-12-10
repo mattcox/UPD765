@@ -17,10 +17,24 @@ import EmulatorKit
 /// Most commands then execute, passing sector data a byte at a time through
 /// the data register, and end with result bytes to read.
 ///
-/// The CPU polls the status register: this model has no interrupt or DMA
-/// lines. Nor does it have a terminal count line, so a read or write always
-/// ends at the end of the cylinder, with that error, as on the +3 and the
-/// CPC, whose software expects it.
+/// The host can wire the chip's other lines, or leave them, as the +3 and
+/// the CPC do:
+///
+/// - The interrupt line, ``isInterruptRequested(at:)``, rises as a command
+///   reaches its result phase, as a seek or recalibration ends, and in
+///   non-DMA mode as each byte of sector data is wanted.
+/// - With DMA wired, ``hasDMA``, the specify command can choose DMA mode, in
+///   which the DMA controller passes sector data instead of the CPU, through
+///   ``isDMARequested(at:)``, ``acknowledgeDMARead(at:)`` and
+///   ``acknowledgeDMAWrite(_:at:)``.
+/// - With the terminal count line wired, ``hasTerminalCount``, raising it
+///   with ``setTerminalCount(_:at:)`` ends a read, write, scan or format
+///   normally. Without it, a read or write always ends at the end of the
+///   cylinder, with that error, as on the +3 and the CPC, whose software
+///   expects it.
+///
+/// The chip's polling of the drives' ready lines after a reset, which
+/// raises an interrupt for each drive, isn't modelled.
 ///
 /// The drives' motors are worked from outside the chip, with
 /// ``setMotor(_:at:)``. Units a command picks beyond the drives wrap round
@@ -49,6 +63,27 @@ public struct UPD765: Resettable, Sendable {
 /// The drives, for units 0 to 3: one to four of them.
 ///
 	public var drives: [FloppyDrive]
+
+/// Whether the host wires the DMA request and acknowledge lines. Without
+/// them the CPU passes every byte, whatever mode the specify command asks
+/// for.
+///
+	public let hasDMA: Bool
+
+/// Whether the host wires the terminal count line. With it, the controller
+/// waits for each sector's CRC to pass under the head before moving on, as
+/// the chip does, so that the host can raise the line after the sector's
+/// last byte. Without it, the controller moves on at once, as Fuse has it.
+///
+	public let hasTerminalCount: Bool
+
+// Whether the specify command chose DMA mode, with DMA wired.
+//
+	private var isDMAMode = false
+
+// Whether the host holds the terminal count line high.
+//
+	private var isTerminalCountRaised = false
 
 // The clock times are counted in.
 //
@@ -168,6 +203,19 @@ public struct UPD765: Resettable, Sendable {
 		case senseDriveStatus
 		case invalid
 
+		// Whether the command reads, writes or looks at the disk, and so has an
+		// execution phase, and raises the interrupt line as it reaches its
+		// result phase.
+		//
+		var hasExecutionPhase: Bool {
+			switch self {
+				case .readData, .readTrack, .writeData, .formatTrack, .scan, .readID:
+					true
+				default:
+					false
+			}
+		}
+
 		// Identifies a command byte.
 		//
 		init(_ byte: UInt8) {
@@ -224,6 +272,7 @@ public struct UPD765: Resettable, Sendable {
 		case headLoaded
 		case foundID(Int)
 		case notFound
+		case sectorEnded
 	}
 
 // A unit's seek or recalibration.
@@ -258,10 +307,15 @@ public struct UPD765: Resettable, Sendable {
 ///   - clockHz: The controller's own clock: 4 MHz on the +3 and the CPC,
 ///   for 3-inch and 5.25-inch drives, or 8 MHz for 8-inch drives.
 ///   - cpuClockHz: The clock times are counted in, usually the CPU's.
+///   - hasDMA: Whether the host wires the DMA request and acknowledge
+///   lines.
+///   - hasTerminalCount: Whether the host wires the terminal count line.
 ///
-	public init(drives: [FloppyDrive], clockHz: Int = 4_000_000, cpuClockHz: Int) {
+	public init(drives: [FloppyDrive], clockHz: Int = 4_000_000, cpuClockHz: Int, hasDMA: Bool = false, hasTerminalCount: Bool = false) {
 		precondition((1...4).contains(drives.count), "The µPD765 drives one to four units")
 		self.drives = drives
+		self.hasDMA = hasDMA
+		self.hasTerminalCount = hasTerminalCount
 		self.clockHz = clockHz
 		self.cpuClockHz = cpuClockHz
 		positions = [Int](repeating: 0, count: drives.count)
@@ -271,11 +325,14 @@ public struct UPD765: Resettable, Sendable {
 	}
 
 /// Resets the controller, as its reset line does. The drives keep their
-/// disks and their heads stay where they are; their motors stop.
+/// disks and their heads stay where they are; their motors stop. The
+/// controller leaves DMA mode, and the terminal count line stays as the host
+/// holds it.
 ///
 	public mutating func reset() {
-		var reset = UPD765(drives: drives, clockHz: clockHz, cpuClockHz: cpuClockHz)
+		var reset = UPD765(drives: drives, clockHz: clockHz, cpuClockHz: cpuClockHz, hasDMA: hasDMA, hasTerminalCount: hasTerminalCount)
 		reset.positions = positions
+		reset.isTerminalCountRaised = isTerminalCountRaised
 		for index in reset.drives.indices {
 			reset.drives[index].setMotor(false, at: 0, cpuClockHz: cpuClockHz)
 		}
@@ -346,7 +403,159 @@ public struct UPD765: Resettable, Sendable {
 ///
 	public mutating func readStatus(at cycle: Int) -> UInt8 {
 		catchUp(to: cycle)
-		return mainStatus
+		return visibleStatus
+	}
+
+// The main status register as the CPU sees it. In DMA mode, the DMA
+// controller passes the sector data, so the register doesn't ask the CPU
+// for it, nor show the execution phase.
+//
+	private var visibleStatus: UInt8 {
+		guard isDMAMode && phase == .execution else {
+			return mainStatus
+		}
+		return mainStatus & ~(Self.requestForMaster | Self.executionMode)
+	}
+
+// Whether the controller wants a byte of sector data passed.
+//
+	private var isByteRequested: Bool {
+		phase == .execution && mainStatus & Self.requestForMaster != 0
+	}
+
+/// Whether the interrupt line is raised. It rises as a command that reads,
+/// writes or looks at the disk reaches its result phase, and falls as the
+/// first result is read. It rises as a seek or recalibration ends, and falls
+/// as sense interrupt status reports it. In non-DMA mode, it is raised
+/// while the controller wants a byte of sector data passed.
+///
+/// - Parameters:
+///   - cycle: The time, in host clock cycles.
+///
+/// - Returns: Whether the line is raised.
+///
+	public mutating func isInterruptRequested(at cycle: Int) -> Bool {
+		catchUp(to: cycle)
+		switch phase {
+			case .result:
+				if resultIndex == 0 && command.hasExecutionPhase {
+					return true
+				}
+			case .execution:
+				if !isDMAMode && isByteRequested {
+					return true
+				}
+			case .command:
+				break
+		}
+		return seeks.contains { $0.finishedStatus != nil }
+	}
+
+/// Whether the DMA request line is raised: in DMA mode, while the
+/// controller wants a byte of sector data passed.
+///
+/// - Parameters:
+///   - cycle: The time, in host clock cycles.
+///
+/// - Returns: Whether the line is raised.
+///
+	public mutating func isDMARequested(at cycle: Int) -> Bool {
+		catchUp(to: cycle)
+		return isDMAMode && isByteRequested
+	}
+
+/// Passes a byte of sector data to the DMA controller, as it acknowledges a
+/// request to read. Ignored unless the controller is asking for one.
+///
+/// - Parameters:
+///   - cycle: The time, in host clock cycles.
+///
+/// - Returns: The byte, or `FF` if the controller has nothing to pass.
+///
+	public mutating func acknowledgeDMARead(at cycle: Int) -> UInt8 {
+		catchUp(to: cycle)
+		now = cycle
+		guard isDMAMode && isByteRequested && mainStatus & Self.dataToCPU != 0 else {
+			return 0xFF
+		}
+		return transferByteOut(at: cycle)
+	}
+
+/// Takes a byte of sector data from the DMA controller, as it acknowledges
+/// a request to write. Ignored unless the controller is asking for one.
+///
+/// - Parameters:
+///   - value: The byte.
+///   - cycle: The time, in host clock cycles.
+///
+	public mutating func acknowledgeDMAWrite(_ value: UInt8, at cycle: Int) {
+		catchUp(to: cycle)
+		now = cycle
+		guard isDMAMode && isByteRequested && mainStatus & Self.dataToCPU == 0 else {
+			return
+		}
+		transferByteIn(value, at: cycle)
+	}
+
+/// Raises or lowers the terminal count line. Ignored unless
+/// ``hasTerminalCount`` says it is wired.
+///
+/// Raised while a read, write, scan or format runs, it ends the command
+/// normally, after the bytes already passed, with the ID of the sector
+/// after the last one passed. The sector under the head carries on to its
+/// end, and a write fills the rest of it with zeros. The host raises it
+/// after the last byte it wants, as a DMA controller does as its count runs
+/// out, before that sector's CRC has passed. While the line stays raised,
+/// every such command ends after its first sector.
+///
+/// - Parameters:
+///   - isRaised: Whether the line is raised.
+///   - cycle: The time, in host clock cycles.
+///
+	public mutating func setTerminalCount(_ isRaised: Bool, at cycle: Int) {
+		guard hasTerminalCount else {
+			return
+		}
+		catchUp(to: cycle)
+		now = cycle
+		isTerminalCountRaised = isRaised
+		guard isRaised, phase == .execution else {
+			return
+		}
+		switch command {
+			case .readData, .readTrack, .writeData, .scan:
+				if pendingAction == .sectorEnded {
+					// The last byte has passed, and its sector's CRC is passing.
+					//
+					schedule(.none, at: Int.max)
+					endByTerminalCount()
+				}
+				else if isByteRequested && bufferIndex < buffer.count {
+					// The sector being passed carries on under the head to its end.
+					// A scan ignores the bytes it wasn't sent, as it does FF.
+					//
+					if command == .scan {
+						buffer.replaceSubrange(bufferIndex..., with: repeatElement(0xFF, count: buffer.count - bufferIndex))
+					}
+					bufferIndex = buffer.count
+					finishTransfer(at: cycle)
+				}
+				else {
+					// Between sectors: the ID has already moved on to the next.
+					//
+					schedule(.none, at: Int.max)
+					finishWithResults()
+				}
+			case .formatTrack:
+				schedule(.none, at: Int.max)
+				if !formatted.sectors.isEmpty {
+					drives[driveIndex].setTrack(formatted, head: head)
+					positions[driveIndex] = 0
+				}
+				finishWithResults(id: formatID)
+			default:
+				break
+		}
 	}
 
 /// Reads the data register: a byte of sector data or a result,
@@ -360,17 +569,12 @@ public struct UPD765: Resettable, Sendable {
 	public mutating func readData(at cycle: Int) -> UInt8 {
 		catchUp(to: cycle)
 		now = cycle
-		guard mainStatus & (Self.requestForMaster | Self.dataToCPU) == Self.requestForMaster | Self.dataToCPU else {
+		guard visibleStatus & (Self.requestForMaster | Self.dataToCPU) == Self.requestForMaster | Self.dataToCPU else {
 			return 0xFF
 		}
 		switch phase {
 			case .execution:
-				let byte = buffer[bufferIndex]
-				bufferIndex += 1
-				if bufferIndex == buffer.count {
-					finishTransfer(at: cycle)
-				}
-				return byte
+				return transferByteOut(at: cycle)
 			case .result:
 				let byte = results[resultIndex]
 				resultIndex += 1
@@ -394,15 +598,11 @@ public struct UPD765: Resettable, Sendable {
 	public mutating func writeData(_ value: UInt8, at cycle: Int) {
 		catchUp(to: cycle)
 		now = cycle
-		guard mainStatus & (Self.requestForMaster | Self.dataToCPU) == Self.requestForMaster else {
+		guard visibleStatus & (Self.requestForMaster | Self.dataToCPU) == Self.requestForMaster else {
 			return
 		}
 		if phase == .execution {
-			buffer[bufferIndex] = value
-			bufferIndex += 1
-			if bufferIndex == buffer.count {
-				finishTransfer(at: cycle)
-			}
+			transferByteIn(value, at: cycle)
 			return
 		}
 
@@ -418,6 +618,38 @@ public struct UPD765: Resettable, Sendable {
 		if parameterCount == command.parameterCount {
 			parameterCount = 0
 			execute(at: cycle)
+		}
+	}
+
+// Passes the next byte of sector data out, to the CPU or the DMA
+// controller.
+//
+// - Parameters:
+//   - cycle: The time, in host clock cycles.
+//
+// - Returns: The byte.
+//
+	private mutating func transferByteOut(at cycle: Int) -> UInt8 {
+		let byte = buffer[bufferIndex]
+		bufferIndex += 1
+		if bufferIndex == buffer.count {
+			finishTransfer(at: cycle)
+		}
+		return byte
+	}
+
+// Takes the next byte of sector data in, from the CPU or the DMA
+// controller.
+//
+// - Parameters:
+//   - value: The byte.
+//   - cycle: The time, in host clock cycles.
+//
+	private mutating func transferByteIn(_ value: UInt8, at cycle: Int) {
+		buffer[bufferIndex] = value
+		bufferIndex += 1
+		if bufferIndex == buffer.count {
+			finishTransfer(at: cycle)
 		}
 	}
 
@@ -568,6 +800,10 @@ public struct UPD765: Resettable, Sendable {
 				headUnloadCycles = specifiedCycles(unload == 0 ? 128 : unload)
 				let load = Int(parameters[1] & 0xFE)
 				headLoadCycles = specifiedCycles(load == 0 ? 256 : load)
+
+				// Bit 0 is ND: clear asks for DMA mode, if DMA is wired.
+				//
+				isDMAMode = hasDMA && parameters[1] & 0x01 == 0
 				finish()
 			case .senseDriveStatus:
 				var status3 = status0
@@ -778,6 +1014,8 @@ public struct UPD765: Resettable, Sendable {
 			case .notFound:
 				status0 |= 0x40
 				finishWithResults()
+			case .sectorEnded:
+				sectorPassed(at: cycle)
 		}
 	}
 
@@ -985,7 +1223,47 @@ public struct UPD765: Resettable, Sendable {
 		if let track = drive.track(head: head), sectorIndex < track.sectors.count {
 			positions[driveIndex] = layout(of: track)[sectorIndex].dataEnd
 		}
+		if isTerminalCountRaised {
+			endByTerminalCount()
+			return
+		}
+		if hasTerminalCount {
+			// The sector's CRC passes under the head before the controller moves
+			// on, and until then the terminal count line can end the command.
+			//
+			schedule(.sectorEnded, at: cycle &+ 2 * cpuClockHz / 5 / drive.trackLength)
+			return
+		}
 		sectorPassed(at: cycle)
+	}
+
+// Ends a command normally as a sector passes with the terminal count line
+// raised, with the ID of the sector after it: the next record, or the first
+// on the other side for a multi-track command, or the first of the next
+// cylinder. A sector read with a bad data CRC still ends with that error.
+//
+	private mutating func endByTerminalCount() {
+		if let track = drive.track(head: head), sectorIndex < track.sectors.count, command == .readData || command == .readTrack, track.sectors[sectorIndex].hasDataError {
+			status0 |= 0x40
+			status1 |= 0x20
+			status2 |= 0x20
+			finishWithResults()
+			return
+		}
+		let isMultiTrack = commandByte & 0x80 != 0
+		if parameters[3] < parameters[5] {
+			parameters[3] &+= 1
+		}
+		else {
+			parameters[3] = 1
+			if isMultiTrack {
+				parameters[2] ^= 1
+			}
+			if !isMultiTrack || parameters[2] == 0 {
+				parameters[1] &+= 1
+			}
+		}
+		finishWithResults()
 	}
 
 // Writes the sector the CPU has just sent, replacing its data and status.
@@ -1174,7 +1452,7 @@ public struct UPD765: Resettable, Sendable {
 			data: [UInt8](repeating: parameters[4], count: size)
 		))
 		formatID = Array(buffer[0...3])
-		if formatted.sectors.count < Int(parameters[2]) || parameters[2] == 0 && formatted.sectors.isEmpty {
+		if !isTerminalCountRaised, formatted.sectors.count < Int(parameters[2]) || parameters[2] == 0 && formatted.sectors.isEmpty {
 			buffer = [UInt8](repeating: 0, count: 4)
 			bufferIndex = 0
 			mainStatus = Self.requestForMaster | Self.executionMode | Self.controllerBusy | mainStatus & 0x0F
@@ -1203,5 +1481,56 @@ extension UPD765.Seek: Codable {
 }
 
 extension UPD765: Codable {
+/// Initialize a controller from a saved one. Saves made before the
+/// controller had DMA and terminal count lines load with neither wired.
+///
+/// - Parameters:
+///   - decoder: The decoder to read from.
+///
+/// - Throws: Any error the decoder throws.
+///
+	public init(from decoder: any Decoder) throws {
+		let container = try decoder.container(keyedBy: CodingKeys.self)
+		func value<Value: Decodable>(_ key: CodingKeys) throws -> Value {
+			try container.decode(Value.self, forKey: key)
+		}
+		drives = try value(.drives)
+		hasDMA = try container.decodeIfPresent(Bool.self, forKey: .hasDMA) ?? false
+		hasTerminalCount = try container.decodeIfPresent(Bool.self, forKey: .hasTerminalCount) ?? false
+		isDMAMode = try container.decodeIfPresent(Bool.self, forKey: .isDMAMode) ?? false
+		isTerminalCountRaised = try container.decodeIfPresent(Bool.self, forKey: .isTerminalCountRaised) ?? false
+		cpuClockHz = try value(.cpuClockHz)
+		clockHz = try value(.clockHz)
+		positions = try value(.positions)
+		selectedDrive = try value(.selectedDrive)
+		mainStatus = try value(.mainStatus)
+		phase = try value(.phase)
+		command = try value(.command)
+		commandByte = try value(.commandByte)
+		parameters = try value(.parameters)
+		parameterCount = try value(.parameterCount)
+		results = try value(.results)
+		resultIndex = try value(.resultIndex)
+		status0 = try value(.status0)
+		status1 = try value(.status1)
+		status2 = try value(.status2)
+		stepCycles = try value(.stepCycles)
+		headLoadCycles = try value(.headLoadCycles)
+		headUnloadCycles = try value(.headUnloadCycles)
+		isHeadLoaded = try value(.isHeadLoaded)
+		headUnloadCycle = try value(.headUnloadCycle)
+		pendingAction = try value(.pendingAction)
+		pendingCycle = try value(.pendingCycle)
+		presentCylinders = try value(.presentCylinders)
+		seeks = try value(.seeks)
+		buffer = try value(.buffer)
+		bufferIndex = try value(.bufferIndex)
+		sectorIndex = try value(.sectorIndex)
+		indexPassesLeft = try value(.indexPassesLeft)
+		weakReads = try value(.weakReads)
+		now = try value(.now)
+		formatted = try value(.formatted)
+		formatID = try value(.formatID)
+	}
 }
 #endif

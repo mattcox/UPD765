@@ -6,6 +6,7 @@
 //  Copyright © 2026 Matt Cox. All rights reserved.
 //
 
+import Foundation
 import Testing
 import UPD765
 
@@ -134,14 +135,26 @@ private let cyclesPerFrame = 70_908
 // Drives a disk controller by its registers, keeping the time in the frame.
 //
 private struct DiskDriver {
-	var controller = UPD765(
-		drives: [
-			FloppyDrive(isConnected: true, sideCount: 1, lastCylinder: 42),
-			FloppyDrive(isConnected: false, sideCount: 2, lastCylinder: 82),
-		],
-		cpuClockHz: cpuClockHz
-	)
+	var controller: UPD765
 	var cycle = 0
+
+	// A controller with a +3's two drives.
+	//
+	// - Parameters:
+	//   - hasDMA: Whether the DMA lines are wired.
+	//   - hasTerminalCount: Whether the terminal count line is wired.
+	//
+	init(hasDMA: Bool = false, hasTerminalCount: Bool = false) {
+		controller = UPD765(
+			drives: [
+				FloppyDrive(isConnected: true, sideCount: 1, lastCylinder: 42),
+				FloppyDrive(isConnected: false, sideCount: 2, lastCylinder: 82),
+			],
+			cpuClockHz: cpuClockHz,
+			hasDMA: hasDMA,
+			hasTerminalCount: hasTerminalCount
+		)
+	}
 
 	// Lets time pass, ending frames as the machine would.
 	//
@@ -188,6 +201,39 @@ private struct DiskDriver {
 			wait(30)
 		}
 		return bytes
+	}
+
+	// Reads sector data the controller passes to the CPU, raising the
+	// terminal count line after the last byte wanted.
+	//
+	// - Parameters:
+	//   - count: The bytes wanted.
+	//
+	// - Returns: The bytes.
+	//
+	mutating func read(count: Int) -> [UInt8] {
+		var bytes: [UInt8] = []
+		while bytes.count < count, let status = waitForRequest(), status & 0x60 == 0x60 {
+			bytes.append(controller.readData(at: cycle))
+			wait(30)
+		}
+		controller.setTerminalCount(true, at: cycle)
+		controller.setTerminalCount(false, at: cycle)
+		return bytes
+	}
+
+	// Waits for the DMA request line, or a second.
+	//
+	// - Returns: Whether it rose.
+	//
+	mutating func waitForDMARequest() -> Bool {
+		for _ in 0..<35_000 {
+			if controller.isDMARequested(at: cycle) {
+				return true
+			}
+			wait(100)
+		}
+		return false
 	}
 
 	// Turns the motor on and waits for the drive to be ready.
@@ -394,5 +440,151 @@ struct UPD765Tests {
 		let second = driver.read()
 		#expect(Array(first[512...]) == [0x40, 0x20, 0x20, 0, 0, 3, 2], "Data error")
 		#expect(first[..<512] != second[..<512], "Weak")
+	}
+
+	@Test("The interrupt line rises for each byte, for the result, and as a seek ends")
+	func interrupts() {
+		var driver = DiskDriver()
+		driver.controller.insert(plus3Disk(), drive: 0)
+		driver.spinUp()
+		var isInterrupting = driver.controller.isInterruptRequested(at: driver.cycle)
+		#expect(!isInterrupting)
+
+		driver.send([0x0F, 0x00, 2])
+		driver.wait(cpuClockHz / 10)
+		isInterrupting = driver.controller.isInterruptRequested(at: driver.cycle)
+		#expect(isInterrupting, "The seek has ended")
+		driver.send([0x08])
+		#expect(driver.read() == [0x20, 2])
+		isInterrupting = driver.controller.isInterruptRequested(at: driver.cycle)
+		#expect(!isInterrupting, "Sense interrupt status reported it")
+
+		driver.send([0x46, 0x00, 2, 0, 1, 2, 1, 0x2A, 0xFF])
+		_ = driver.waitForRequest()
+		isInterrupting = driver.controller.isInterruptRequested(at: driver.cycle)
+		#expect(isInterrupting, "A byte is wanted")
+		for _ in 0..<512 {
+			_ = driver.waitForRequest()
+			_ = driver.controller.readData(at: driver.cycle)
+			driver.wait(30)
+		}
+		_ = driver.waitForRequest()
+		isInterrupting = driver.controller.isInterruptRequested(at: driver.cycle)
+		#expect(isInterrupting, "The result is ready")
+		_ = driver.controller.readData(at: driver.cycle)
+		isInterrupting = driver.controller.isInterruptRequested(at: driver.cycle)
+		#expect(!isInterrupting, "Reading the first result lowers it")
+
+		driver.send([0x04, 0x00])
+		_ = driver.waitForRequest()
+		isInterrupting = driver.controller.isInterruptRequested(at: driver.cycle)
+		#expect(!isInterrupting, "Sense drive status has no execution phase")
+	}
+
+	@Test("Terminal count ends a read normally, with the ID of the sector after the last", arguments: [
+		(UInt8(4), UInt8(5), [UInt8](arrayLiteral: 0x00, 0x00, 0x00, 3, 0, 6, 2)),
+		(8, 9, [0x00, 0x00, 0x00, 4, 0, 1, 2]),
+	])
+	func terminalCountRead(record: UInt8, last: UInt8, results: [UInt8]) {
+		var driver = DiskDriver(hasTerminalCount: true)
+		driver.controller.insert(plus3Disk(), drive: 0)
+		driver.spinUp()
+		_ = driver.seek([0x0F, 0x00, 3])
+
+		driver.send([0x46, 0x00, 3, 0, record, 2, 9, 0x2A, 0xFF])
+		let count = Int(last - record + 1) * 512
+		let bytes = driver.read(count: count)
+
+		#expect(bytes.count == count)
+		#expect(bytes.last == 0x30 | last)
+		#expect(driver.read() == results, "Normal termination at the next sector, or the next cylinder's first")
+	}
+
+	@Test("Terminal count partway through a write fills the rest of the sector with zeros")
+	func terminalCountWrite() {
+		var driver = DiskDriver(hasTerminalCount: true)
+		driver.controller.insert(plus3Disk(), drive: 0)
+		driver.spinUp()
+
+		driver.send([0x45, 0x00, 0, 0, 2, 2, 9, 0x2A, 0xFF])
+		for _ in 0..<100 {
+			_ = driver.waitForRequest()
+			driver.controller.writeData(0x77, at: driver.cycle)
+			driver.wait(30)
+		}
+		driver.controller.setTerminalCount(true, at: driver.cycle)
+		driver.controller.setTerminalCount(false, at: driver.cycle)
+
+		#expect(driver.read() == [0x00, 0x00, 0x00, 0, 0, 3, 2])
+		let data = driver.controller.drives[0].disk?.track(cylinder: 0, side: 0)?.sectors[1].data
+		#expect(data == [UInt8](repeating: 0x77, count: 100) + [UInt8](repeating: 0, count: 412))
+	}
+
+	@Test("In DMA mode, the DMA controller passes the data and the CPU sees no requests")
+	func dma() {
+		var driver = DiskDriver(hasDMA: true, hasTerminalCount: true)
+		driver.controller.insert(plus3Disk(), drive: 0)
+		driver.spinUp()
+		driver.send([0x03, 0xAF, 0x02])
+
+		driver.send([0x46, 0x00, 0, 0, 7, 2, 9, 0x2A, 0xFF])
+		var bytes: [UInt8] = []
+		while bytes.count < 512, driver.waitForDMARequest() {
+			let status = driver.controller.readStatus(at: driver.cycle)
+			#expect(status & 0xA0 == 0, "No request to the CPU, and no execution phase shown")
+			let isInterrupting = driver.controller.isInterruptRequested(at: driver.cycle)
+			#expect(!isInterrupting, "No interrupt for each byte")
+			bytes.append(driver.controller.acknowledgeDMARead(at: driver.cycle))
+			driver.wait(30)
+		}
+		driver.controller.setTerminalCount(true, at: driver.cycle)
+		driver.controller.setTerminalCount(false, at: driver.cycle)
+
+		#expect(bytes == [UInt8](repeating: 0x07, count: 512))
+		let isInterrupting = driver.controller.isInterruptRequested(at: driver.cycle)
+		#expect(isInterrupting, "The result is ready")
+		#expect(driver.read() == [0x00, 0x00, 0x00, 0, 0, 8, 2])
+	}
+
+	@Test("Without DMA wired, specify's DMA mode is ignored and the CPU passes the data")
+	func dmaNotWired() {
+		var driver = DiskDriver()
+		driver.controller.insert(plus3Disk(), drive: 0)
+		driver.spinUp()
+		driver.send([0x03, 0xAF, 0x02])
+
+		driver.send([0x46, 0x00, 0, 0, 9, 2, 9, 0x2A, 0xFF])
+		let isRequesting = driver.controller.isDMARequested(at: driver.cycle)
+		#expect(!isRequesting)
+		#expect(driver.read().count == 512 + 7)
+	}
+
+	@Test("A controller saved before the DMA and terminal count lines loads with neither")
+	func olderSave() throws {
+		var driver = DiskDriver()
+		driver.controller.insert(plus3Disk(), drive: 0)
+		var saved = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(driver.controller)) as? [String: Any])
+		for key in ["hasDMA", "hasTerminalCount", "isDMAMode", "isTerminalCountRaised"] {
+			let removed = saved.removeValue(forKey: key)
+			#expect(removed != nil)
+		}
+
+		let controller = try JSONDecoder().decode(UPD765.self, from: JSONSerialization.data(withJSONObject: saved))
+
+		#expect(!controller.hasDMA && !controller.hasTerminalCount)
+		#expect(controller.drives == driver.controller.drives)
+	}
+
+	@Test("Without the terminal count line wired, raising it does nothing and reads end at the end of the cylinder")
+	func terminalCountNotWired() {
+		var driver = DiskDriver()
+		driver.controller.insert(plus3Disk(), drive: 0)
+		driver.spinUp()
+
+		driver.send([0x46, 0x00, 0, 0, 9, 2, 9, 0x2A, 0xFF])
+		let bytes = driver.read(count: 512)
+
+		#expect(bytes.count == 512)
+		#expect(driver.read() == [0x40, 0x80, 0x00, 0, 0, 9, 2])
 	}
 }
