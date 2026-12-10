@@ -1,0 +1,49 @@
+# Builds the documentation with DocC and publishes it to GitHub Pages, on
+# every push to main.
+name: Documentation
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One publish at a time, letting a running one finish.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the documentation
+        run: |
+          swift package --allow-writing-to-directory site \
+            generate-documentation --target UPD765 \
+            --disable-indexing \
+            --transform-for-static-hosting \
+            --hosting-base-path UPD765 \
+            --output-path site
+          # The site's address goes straight to the documentation.
+          echo '<!DOCTYPE html><meta http-equiv="refresh" content="0; url=documentation/upd765/">' > site/index.html
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

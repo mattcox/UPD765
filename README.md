@@ -66,6 +66,10 @@ let saved = fdc.drives[0].disk?.encodedBytes()
 
 A drive's `isModified` says whether anything has been written to its disk.
 
+## Documentation
+
+The documentation is at [mattcox.github.io/UPD765](https://mattcox.github.io/UPD765/).
+
 ## Installation
 
 UPD765 is distributed using the [Swift Package Manager](https://swift.org/package-manager). To install it within another Swift package, add it as a dependency within your `Package.swift` manifest:
